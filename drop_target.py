@@ -51,6 +51,8 @@ class NativeDrop:
                 wintypes.WPARAM, wintypes.LPARAM)
             self._proc_ref = self._WNDPROC(self._wndproc)
             self._proc_addr = ctypes.cast(self._proc_ref, ctypes.c_void_p).value or 0
+            if not self._proc_addr:
+                raise OSError("无法取得 WNDPROC 地址")
             self.refresh()
             if not self._old:
                 raise OSError("窗口树为空")

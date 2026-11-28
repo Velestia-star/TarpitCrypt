@@ -144,6 +144,24 @@ def test_container() -> None:
             check("截断容器友好报错", True)
 
 
+def test_batch_normalize() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "BatApp"
+        src.mkdir()
+        (src / "start.bat").write_bytes(
+            "@echo off\nrem 中文注释\npython app.py\n".encode("utf-8"))
+        (src / "app.py").write_text("print(1)\n", encoding="utf-8")
+        blob, _stats = rp.build_container(src, decoys=0, farm_mb=0)
+        plain, manifest, _core = rp.open_core(blob)
+        out = Path(td) / "out"
+        rp.safe_extract(plain, out)
+        data = (out / "start.bat").read_bytes()
+        check("批处理换行为 CRLF",
+              b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b""))
+        check("批处理转 GBK 后可读", "中文注释" in data.decode("gbk"))
+        check("批处理入口识别正确", manifest.entry == "start.bat")
+
+
 def test_split() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -297,7 +315,10 @@ def test_native_guard() -> None:
     check("分析环境只跑诱饵、不解真实核心",
           "runDecoy" in src and "deriveKeyV4" not in src)
     check("诱饵模式受 --no-guard 开关控制", "c.Flags&0x01" in src)
-    check("隐藏 shell 判定存在", "parentVisible" in src and "hiddenTerm" in src)
+    check("隐藏 shell 判定存在", "parentConsoleVisible" in src and "hiddenTerm" in src)
+    check("运行时反调试覆盖子进程",
+          "jobDebugged" in src and "CheckRemoteDebuggerPresent" in src)
+    check("明文内存清零", "wipeBytes" in src and "FreeOSMemory" in src)
     poly = (HERE / "native" / "poly_gen.go").read_text(encoding="utf-8")
     check("v4 派生函数以闭包注入且不暴露名称",
           "keyFn =" in poly and "deriveKeyV4" not in poly)
@@ -306,6 +327,7 @@ def test_native_guard() -> None:
 def main() -> int:
     test_compile()
     test_container()
+    test_batch_normalize()
     test_split()
     test_native_container()
     test_excludes_entry()

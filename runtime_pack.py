@@ -86,7 +86,7 @@ DEFAULT_DECOYS = 12
 DEFAULT_FARM_MB = 8
 MAX_DECOYS = 64
 MAX_FARM_MB = 64
-MAX_PACKAGE_BYTES = 512 * 1024 * 1024
+MAX_PACKS = 65535
 
 # 默认排除：版本库 / 缓存 / 日志 / 本地环境变量。node_modules、plugins 等运行时依赖保留。
 DEFAULT_EXCLUDES = (
@@ -134,6 +134,7 @@ class Manifest:
     unpacked_bytes: int
     profile: str
     created: str
+    python: str = ""
 
     def to_bytes(self) -> bytes:
         return json.dumps(self.__dict__, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -400,6 +401,125 @@ def scan_package(src: str | Path, excludes: list[str] | tuple[str, ...] | None =
     }
 
 
+def _available_ram() -> int | None:
+    """Windows 下返回可用物理内存；其他平台返回 None。"""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return int(status.ullAvailPhys)
+    return None
+
+
+def _check_resources(total_bytes: int, out_path: Path | None) -> None:
+    """没有固定体积上限；按本机可用内存 / 输出盘空间提前给出明确提示。
+
+    构建峰值约为解压体积的 3 倍，输出 exe 约为解压体积的 1.1–1.5 倍。
+    """
+    need_ram = total_bytes * 3 + 512 * 1024 * 1024
+    avail = _available_ram()
+    if avail is not None and need_ram > avail:
+        raise RuntimePackError(
+            f"可用内存不足：程序包 {total_bytes / 1048576:.0f} MB，"
+            f"预计需要约 {need_ram / 1048576:.0f} MB，当前可用约 "
+            f"{avail / 1048576:.0f} MB。请关闭其他程序，或拆分为多个小包。"
+        )
+    if out_path is not None:
+        try:
+            need_disk = int(total_bytes * 1.5) + 256 * 1024 * 1024
+            free = shutil.disk_usage(Path(out_path).anchor or ".").free
+            if free < need_disk:
+                raise RuntimePackError(
+                    f"输出盘空间不足：预计需要约 {need_disk / 1048576:.0f} MB，"
+                    f"当前可用约 {free / 1048576:.0f} MB。请清理磁盘或换输出位置。"
+                )
+        except OSError:
+            pass
+
+
+def _normalize_batch(data: bytes) -> bytes:
+    """批处理必须是 CRLF + ANSI/GBK；LF 文件会被 cmd.exe 拆错，直接跑不起来。"""
+    text = None
+    for enc in ("utf-8-sig", "gbk", "utf-16"):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = data.decode("utf-8", "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    try:
+        return text.encode("gbk")
+    except UnicodeEncodeError:
+        return text.encode("gbk", "replace")
+
+
+def _python_hint() -> str:
+    """记录一个可用的 Python 解释器：.py 入口的机器上 PATH 往往只有应用商店别名，
+    启动器可以退回这个路径（同机运行时有效）。GUI 被 PyInstaller 打包后
+    sys.executable 指向本工具本身，因此再查注册表里的真实安装。"""
+    cands: list[str] = []
+    if not getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        if exe.suffix.lower() == ".exe":
+            cands += [str(exe.with_name("pythonw.exe")), str(exe)]
+    try:
+        import winreg
+
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for sub in (r"SOFTWARE\Python\PythonCore",
+                        r"SOFTWARE\WOW6432Node\Python\PythonCore"):
+                try:
+                    base = winreg.OpenKey(root, sub)
+                except OSError:
+                    continue
+                try:
+                    i = 0
+                    while True:
+                        try:
+                            ver = winreg.EnumKey(base, i)
+                        except OSError:
+                            break
+                        i += 1
+                        try:
+                            ip = winreg.OpenKey(base, ver + r"\InstallPath")
+                        except OSError:
+                            continue
+                        try:
+                            for value in ("WindowedExecutablePath", "ExecutablePath"):
+                                try:
+                                    cands.append(winreg.QueryValueEx(ip, value)[0])
+                                except OSError:
+                                    pass
+                        finally:
+                            winreg.CloseKey(ip)
+                finally:
+                    winreg.CloseKey(base)
+    except Exception:
+        pass
+    for c in cands:
+        if c and Path(c).is_file():
+            return str(c)
+    return ""
+
+
 def _zip_package(src: Path, entry: str, profile: str,
                  cb: Progress | None = None, *,
                  excludes: tuple[str, ...] = (),
@@ -417,17 +537,16 @@ def _zip_package(src: Path, entry: str, profile: str,
                 f"入口 {entry} 被排除规则过滤，请调整排除项或换入口")
 
     total_bytes = sum(p.stat().st_size for p in files)
-    if total_bytes > MAX_PACKAGE_BYTES:
-        raise RuntimePackError(
-            f"程序包 {total_bytes:,} 字节超过上限 {MAX_PACKAGE_BYTES:,} 字节。"
-            "请拆分或加固较小的程序包。"
-        )
+    _check_resources(total_bytes, out_path)
 
     entry_rel = entry.replace("\\", "/").lstrip("/")
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for i, p in enumerate(files, 1):
             rel = p.name if src.is_file() else p.relative_to(src).as_posix()
-            zf.write(p, rel)
+            if p.suffix.lower() in (".bat", ".cmd"):
+                zf.writestr(rel, _normalize_batch(p.read_bytes()))
+            else:
+                zf.write(p, rel)
             if i % 20 == 0 or i == len(files):
                 _notify(cb, i, len(files), f"打包中 {i}/{len(files)}：{rel[:48]}")
 
@@ -437,6 +556,7 @@ def _zip_package(src: Path, entry: str, profile: str,
         unpacked_bytes=total_bytes,
         profile=profile,
         created=time.strftime("%Y-%m-%d %H:%M:%S"),
+        python=_python_hint() if entry_rel.lower().endswith(".py") else "",
     )
     return buf.getvalue(), manifest, excluded
 
@@ -594,7 +714,7 @@ def parse_container(blob: bytes) -> dict:
         raise RuntimePackError(f"不支持的容器版本：{version}")
     count = struct.unpack("<H", blob[9:11])[0]
     flags = blob[11]
-    if not 1 <= count <= 256:
+    if not 1 <= count <= MAX_PACKS:
         raise RuntimePackError(f"包数量异常：{count}")
     pos = 16
     poly = None
@@ -657,13 +777,21 @@ def embed(runner: str | Path, blob: bytes, out: str | Path) -> Path:
         raise RuntimePackError(f"启动器不存在：{runner_path}")
     if runner_path.suffix.lower() != ".exe":
         raise RuntimePackError(f"启动器必须是 .exe：{runner_path}")
-    runner_bytes = runner_path.read_bytes()
-    offset = len(runner_bytes)
+    runner_bytes_len = runner_path.stat().st_size
+    offset = runner_bytes_len
     footer = FOOTER_MAGIC + struct.pack(
         "<QQQ8s", offset, len(blob), binascii.crc32(blob) & 0xFFFFFFFF, b"")
     assert len(footer) == FOOTER_LEN
     out_path = Path(out)
-    out_path.write_bytes(runner_bytes + blob + footer)
+    if out_path.resolve() == runner_path.resolve():
+        raise RuntimePackError("输出路径不能与启动器相同")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # 流式写启动器，避免再复制一份大容器
+    with out_path.open("wb") as dst:
+        with runner_path.open("rb") as src_file:
+            shutil.copyfileobj(src_file, dst, 4 * 1024 * 1024)
+        dst.write(blob)
+        dst.write(footer)
     return out_path
 
 
@@ -713,24 +841,26 @@ def build_container(
             raise RuntimePackError("原生多态包缺少构建参数")
     else:
         poly = _make_poly(rng)
+    core_bytes = len(real_zip)
     part_bytes = PART_BYTES[trap_profile]
-    core_parts = max(1, (len(real_zip) + part_bytes - 1) // part_bytes)
-    chunk_size = max(1, (len(real_zip) + core_parts - 1) // core_parts)
+    core_parts = max(1, (core_bytes + part_bytes - 1) // part_bytes)
+    chunk_size = max(1, (core_bytes + core_parts - 1) // core_parts)
     chunks = [real_zip[i:i + chunk_size]
-              for i in range(0, len(real_zip), chunk_size)]
+              for i in range(0, core_bytes, chunk_size)]
     core_parts = len(chunks)
     meta_raw = manifest.to_bytes()
     part_payloads = [
         _make_part_payload(i, core_parts, meta_raw, chunk)
         for i, chunk in enumerate(chunks)
     ]
+    del chunks, real_zip  # 分片已复制，释放整包，降低大包峰值内存
 
     decoy_count = decoys
     if core_parts > 2:
         decoy_count = min(decoys, max(4, core_parts))
     _notify(cb, 0, 1, f"正在生成 {decoy_count} 个假包…")
     base = (part_bytes if core_parts > 1
-            else max(1024, min(part_bytes, len(real_zip))))
+            else max(1024, min(part_bytes, core_bytes)))
     items: list[dict] = []
     for _ in range(decoy_count):
         size = max(512, rng.randint(int(base * 0.7), int(base * 1.3)))
@@ -841,7 +971,7 @@ def build_container(
         "part_bytes": part_bytes,
         "farm_packs": farm_packs,
         "farm_mb": farm_mb,
-        "core_bytes": len(real_zip),
+        "core_bytes": core_bytes,
         "container_bytes": len(blob),
         "included_files": manifest.files,
         "included_bytes": manifest.unpacked_bytes,

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"syscall"
@@ -38,17 +39,65 @@ var (
 	user32                 = syscall.NewLazyDLL("user32.dll")
 	procMessageBoxW        = user32.NewProc("MessageBoxW")
 	procMessageBoxTimeoutW = user32.NewProc("MessageBoxTimeoutW")
+	procIsWindowVisible    = user32.NewProc("IsWindowVisible")
 	procEnumWindows        = user32.NewProc("EnumWindows")
 	procGetWindowThreadPID = user32.NewProc("GetWindowThreadProcessId")
-	procIsWindowVisible    = user32.NewProc("IsWindowVisible")
 	kernel32               = syscall.NewLazyDLL("kernel32.dll")
+	shell32                = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteExW    = shell32.NewProc("ShellExecuteExW")
+	procWaitForSingle      = kernel32.NewProc("WaitForSingleObject")
+	procTerminateProcess   = kernel32.NewProc("TerminateProcess")
 	procIsDebuggerPresent  = kernel32.NewProc("IsDebuggerPresent")
 	procCreateSnapshot     = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW    = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW     = kernel32.NewProc("Process32NextW")
 	procCloseHandle        = kernel32.NewProc("CloseHandle")
 	procGetTickCount64     = kernel32.NewProc("GetTickCount64")
+	procCreateJobObjectW   = kernel32.NewProc("CreateJobObjectW")
+	procAssignProcessToJob = kernel32.NewProc("AssignProcessToJobObject")
+	procQueryJobObject     = kernel32.NewProc("QueryInformationJobObject")
+	procOpenProcess        = kernel32.NewProc("OpenProcess")
+	procTerminateJobObject = kernel32.NewProc("TerminateJobObject")
+	procCheckRemoteDebug   = kernel32.NewProc("CheckRemoteDebuggerPresent")
 )
+
+// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+type jobAccounting struct {
+	TotalUserTime             int64
+	TotalKernelTime           int64
+	ThisPeriodTotalUserTime   int64
+	ThisPeriodTotalKernelTime int64
+	TotalPageFaultCount       uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
+}
+
+// JOBOBJECT_BASIC_PROCESS_ID_LIST（固定上限，避免动态分配）
+type jobPIDList struct {
+	NumberOfAssignedProcesses uint32
+	NumberOfProcessIdsInList  uint32
+	ProcessIdList             [512]uintptr
+}
+
+// SHELLEXECUTEINFOW
+type shellExecuteInfo struct {
+	cbSize       uint32
+	fMask        uint32
+	hwnd         uintptr
+	lpVerb       uintptr
+	lpFile       uintptr
+	lpParameters uintptr
+	lpDirectory  uintptr
+	nShow        int32
+	hInstApp     uintptr
+	lpIDList     uintptr
+	lpClass      uintptr
+	hkeyClass    uintptr
+	dwHotKey     uint32
+	hIcon        uintptr
+	hProcess     uintptr
+}
 
 var keyFn func([]Pack) []byte
 
@@ -77,6 +126,7 @@ type Manifest struct {
 	UnpackedBytes int64  `json:"unpacked_bytes"`
 	Profile       string `json:"profile"`
 	Created       string `json:"created"`
+	Python        string `json:"python"`
 }
 
 type Poly struct {
@@ -153,12 +203,17 @@ func main() {
 		os.Exit(1)
 	}
 	if err := safeExtract(zipBytes, tmp); err != nil {
+		wipeBytes(zipBytes)
 		wipe(tmp)
 		msgBox("TarpitCrypt", "解包失败："+err.Error())
 		os.Exit(1)
 	}
+	// 明文包已经落盘，立刻清空内存中的整包，并让 Go 归还空闲页，
+	// 降低内存转储能捞到的解压残留。
+	wipeBytes(zipBytes)
+	debug.FreeOSMemory()
 
-	err = runChild(tmp, manifest.Entry)
+	err = runChild(tmp, manifest.Entry, manifest.Python)
 	wipe(tmp)
 	if err != nil {
 		msgBox("TarpitCrypt", "启动失败："+err.Error())
@@ -178,8 +233,16 @@ func hasCrackArgs() bool {
 }
 
 func debuggerPresent() bool {
-	r, _, _ := procIsDebuggerPresent.Call()
-	return r != 0
+	if r, _, _ := procIsDebuggerPresent.Call(); r != 0 {
+		return true
+	}
+	var present int32
+	cur, _ := syscall.GetCurrentProcess()
+	if r, _, _ := procCheckRemoteDebug.Call(uintptr(cur),
+		uintptr(unsafe.Pointer(&present))); r != 0 && present != 0 {
+		return true
+	}
+	return false
 }
 
 func aiEnv() bool {
@@ -269,8 +332,7 @@ func uptime() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-// parentVisible：父进程是否有可见窗口。人类开的终端有窗口；AI 隐藏调用的 shell 没有。
-func parentVisible(pid uint32) bool {
+func hasVisibleWindow(pid uint32) bool {
 	found := uintptr(0)
 	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 		var wpid uint32
@@ -287,6 +349,23 @@ func parentVisible(pid uint32) bool {
 	return found != 0
 }
 
+// parentConsoleVisible：父终端是否有可见的控制台窗口。
+// 控制台窗口属于 conhost.exe / OpenConsole.exe（通常是 shell 的子进程），
+// 不能只看 shell 自己的窗口，否则会把人手动打开的终端误判成隐藏 shell。
+func parentConsoleVisible(procs map[uint32]procInfo, pid uint32) bool {
+	if hasVisibleWindow(pid) {
+		return true
+	}
+	for _, p := range procs {
+		if p.ppid == pid &&
+			(p.name == "conhost.exe" || p.name == "openconsole.exe") &&
+			hasVisibleWindow(p.pid) {
+			return true
+		}
+	}
+	return false
+}
+
 // isAnalysisEnv：AI Agent 终端、逆向工具、或「新启动的虚拟机」视为分析环境。
 func isAnalysisEnv() bool {
 	procs := listProcesses()
@@ -300,9 +379,9 @@ func isAnalysisEnv() bool {
 	re := anyProc(procs, reTools)
 	vm := anyProc(procs, vmTools) || vmFiles()
 	term := terminals[parent]
-	hiddenTerm := term && ppid != 0 && !parentVisible(ppid)
-	freshVM := vm && uptime() < 15*time.Minute
-	return ai || re || hiddenTerm || (vm && term) || freshVM
+	hiddenTerm := term && ppid != 0 && !parentConsoleVisible(procs, ppid)
+	// 虚拟机只在「终端启动」时视为分析环境；普通用户在虚拟机里双击不误伤。
+	return ai || re || hiddenTerm || (vm && term)
 }
 
 func runDecoy(c *Container) {
@@ -412,7 +491,7 @@ func parseContainer(blob []byte) (*Container, error) {
 	}
 	count := int(binary.LittleEndian.Uint16(blob[9:11]))
 	flags := blob[11]
-	if count < 1 || count > 256 {
+	if count < 1 || count > 65535 {
 		return nil, fmt.Errorf("包数量异常：%d", count)
 	}
 	pos := 16
@@ -587,6 +666,7 @@ func openCore(c *Container) ([]byte, Manifest, error) {
 		key = deriveKey(c.Packs, c.Poly)
 	}
 	var parts []Part
+	var plains [][]byte
 	var legacy []byte
 	var legacyMan Manifest
 	for _, p := range c.Packs {
@@ -603,6 +683,7 @@ func openCore(c *Container) ([]byte, Manifest, error) {
 			_ = json.Unmarshal(p.ManifestRaw, &legacyMan)
 			break
 		}
+		plains = append(plains, plain)
 		parts = append(parts, *part)
 	}
 	if len(parts) > 0 {
@@ -627,6 +708,10 @@ func openCore(c *Container) ([]byte, Manifest, error) {
 		if err := json.Unmarshal(meta, &man); err != nil {
 			return nil, Manifest{}, errors.New("核心清单解析失败")
 		}
+		// 分片明文已经拼进 buf、清单也已解析，立即清空每一片。
+		for _, b := range plains {
+			wipeBytes(b)
+		}
 		return buf.Bytes(), man, nil
 	}
 	if legacy != nil {
@@ -645,6 +730,7 @@ func safeExtract(data []byte, dest string) error {
 		return err
 	}
 	buf := make([]byte, 1024*1024)
+	defer wipeBytes(buf)
 	for _, f := range zr.File {
 		name := filepath.Clean(filepath.FromSlash(f.Name))
 		if name == "." || name == "" {
@@ -717,7 +803,16 @@ func wipe(dir string) {
 	}
 }
 
-func runChild(tmp, entryRel string) error {
+// wipeBytes 覆写内存中的明文包，降低 core dump / 内存转储的利用价值。
+//
+//go:noinline
+func wipeBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func runChild(tmp, entryRel, pyHint string) error {
 	entry := filepath.Join(tmp, filepath.FromSlash(entryRel))
 	rel, err := filepath.Rel(tmp, entry)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
@@ -728,11 +823,20 @@ func runChild(tmp, entryRel string) error {
 	}
 	ext := strings.ToLower(filepath.Ext(entry))
 	var cmd *exec.Cmd
+	pythonExe := ""
 	switch ext {
 	case ".bat", ".cmd":
 		cmd = exec.Command("cmd.exe", "/c", entry)
 	case ".py":
-		cmd = exec.Command("python", entry)
+		// 包内自带 venv 时优先用它：项目的第三方依赖只在虚拟环境里。
+		pythonExe = localPython(tmp)
+		if pythonExe == "" {
+			pythonExe = findPython(pyHint)
+		}
+		if pythonExe == "" {
+			return errors.New("未找到可用的 Python 解释器（.py 入口需要本机安装 Python）")
+		}
+		cmd = exec.Command(pythonExe, entry)
 	default:
 		cmd = exec.Command(entry)
 	}
@@ -744,7 +848,234 @@ func runChild(tmp, entryRel string) error {
 			CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 		}
 	}
-	return cmd.Run()
+	if err := cmd.Start(); err != nil {
+		if needsElevation(err) {
+			return runElevated(entry)
+		}
+		if pythonExe != "" {
+			return fmt.Errorf("无法启动 Python 解释器 %s：%v", pythonExe, err)
+		}
+		return err
+	}
+
+	// 批处理常用 start 拉起真正的 GUI，cmd 会先退出；用 Job 等整棵进程树结束，
+	// 否则会在 GUI 还在读取临时文件时就把目录擦掉。
+	job, assigned := attachJob(cmd)
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var runErr error
+	childDone := false
+	for !childDone {
+		select {
+		case runErr = <-done:
+			childDone = true
+		case <-time.After(400 * time.Millisecond):
+			if debuggerPresent() || (assigned && jobDebugged(job)) {
+				killTree(job, assigned, cmd)
+				<-done
+				runErr = errors.New("检测到调试器，已终止")
+				childDone = true
+			}
+		}
+	}
+
+	if job != 0 {
+		if assigned {
+			// 等待 start 拉起的 GUI 也退出；期间持续检测调试器。
+			for !jobEmpty(job) {
+				if debuggerPresent() || jobDebugged(job) {
+					procTerminateJobObject.Call(job, 1)
+					runErr = errors.New("检测到调试器，已终止")
+					break
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+		}
+		procCloseHandle.Call(job)
+	}
+	if runErr != nil && pythonExe != "" {
+		runErr = fmt.Errorf("%v（解释器 %s）", runErr, pythonExe)
+	}
+	return runErr
+}
+
+// usablePython：过滤掉微软商店的 python 别名（0 字节 reparse point），
+// 这类存根运行脚本只会返回 exit status 1。
+func usablePython(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() || fi.Size() == 0 {
+		return false
+	}
+	return true
+}
+
+// localPython：包内自带 venv 时用它的解释器，项目依赖才齐全。
+func localPython(tmp string) string {
+	for _, d := range []string{"venv", ".venv", "env", ""} {
+		base := filepath.Join(tmp, d)
+		for _, rel := range []string{
+			`Scripts\pythonw.exe`, `Scripts\python.exe`,
+			`pythonw.exe`, `python.exe`,
+		} {
+			p := filepath.Join(base, rel)
+			if usablePython(p) {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// findPython：定位本机可用的 Python。PATH 里可能只有商店别名，
+// 因此优先用打包时记录的路径，再扫描常见安装目录；优先 pythonw，
+// 避免 GUI 程序后面多出黑窗口。hint 是构建机记录的路径（同机有效）。
+func findPython(hint string) string {
+	if hint != "" && usablePython(hint) {
+		return hint
+	}
+	var found []string
+	for _, name := range []string{"pythonw.exe", "python.exe"} {
+		if p, err := exec.LookPath(name); err == nil && usablePython(p) {
+			found = append(found, p)
+		}
+	}
+	if custom := os.Getenv("TARPITCRYPT_PYTHON"); custom != "" && usablePython(custom) {
+		found = append(found, custom)
+	}
+	patterns := []string{
+		filepath.Join(os.Getenv("LOCALAPPDATA"), `Programs\Python\Python3*\pythonw.exe`),
+		filepath.Join(os.Getenv("LOCALAPPDATA"), `Programs\Python\Python3*\python.exe`),
+		`C:\Python3*\pythonw.exe`,
+		`C:\Python3*\python.exe`,
+		filepath.Join(os.Getenv("ProgramFiles"), `Python3*\pythonw.exe`),
+		filepath.Join(os.Getenv("ProgramFiles"), `Python3*\python.exe`),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Python3*\pythonw.exe`),
+	}
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			if usablePython(p) {
+				found = append(found, p)
+			}
+		}
+	}
+	for _, p := range found {
+		if strings.EqualFold(filepath.Base(p), "pythonw.exe") {
+			return p
+		}
+	}
+	if len(found) > 0 {
+		return found[0]
+	}
+	return ""
+}
+
+func attachJob(cmd *exec.Cmd) (uintptr, bool) {
+	job, _, _ := procCreateJobObjectW.Call(0, 0)
+	if job == 0 {
+		return 0, false
+	}
+	ph, _, _ := procOpenProcess.Call(0x0100|0x0001, 0, uintptr(cmd.Process.Pid))
+	if ph == 0 {
+		return job, false
+	}
+	r, _, _ := procAssignProcessToJob.Call(job, ph)
+	procCloseHandle.Call(ph)
+	return job, r != 0
+}
+
+func killTree(job uintptr, assigned bool, cmd *exec.Cmd) {
+	if assigned {
+		procTerminateJobObject.Call(job, 1)
+		return
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func jobEmpty(job uintptr) bool {
+	var acc jobAccounting
+	r, _, _ := procQueryJobObject.Call(job, 1,
+		uintptr(unsafe.Pointer(&acc)), unsafe.Sizeof(acc), 0)
+	return r == 0 || acc.ActiveProcesses == 0
+}
+
+// jobDebugged 检查 Job 内任意子进程（GUI / pythonw 等）是否被调试器附加。
+func jobDebugged(job uintptr) bool {
+	var list jobPIDList
+	r, _, _ := procQueryJobObject.Call(job, 3,
+		uintptr(unsafe.Pointer(&list)), unsafe.Sizeof(list), 0)
+	if r == 0 {
+		return false
+	}
+	n := int(list.NumberOfProcessIdsInList)
+	if n > len(list.ProcessIdList) {
+		n = len(list.ProcessIdList)
+	}
+	self := uint32(os.Getpid())
+	for i := 0; i < n; i++ {
+		pid := uint32(list.ProcessIdList[i])
+		if pid == 0 || pid == self {
+			continue
+		}
+		h, _, _ := procOpenProcess.Call(0x0400, 0, uintptr(pid))
+		if h == 0 {
+			continue
+		}
+		var present int32
+		rr, _, _ := procCheckRemoteDebug.Call(h, uintptr(unsafe.Pointer(&present)))
+		procCloseHandle.Call(h)
+		if rr != 0 && present != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func needsElevation(err error) bool {
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno == 740 {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "requires elevation")
+}
+
+// runElevated 用 ShellExecuteEx("runas") 启动需要管理员权限的程序；
+// 正常程序仍然走 CreateProcess，不会无故弹 UAC。
+func runElevated(entry string) error {
+	verb, _ := syscall.UTF16PtrFromString("runas")
+	file, _ := syscall.UTF16PtrFromString(entry)
+	dir, _ := syscall.UTF16PtrFromString(filepath.Dir(entry))
+	sei := shellExecuteInfo{
+		fMask:       0x00000040 | 0x00000100, // NOCLOSEPROCESS | NOASYNC
+		lpVerb:      uintptr(unsafe.Pointer(verb)),
+		lpFile:      uintptr(unsafe.Pointer(file)),
+		lpDirectory: uintptr(unsafe.Pointer(dir)),
+		nShow:       1,
+	}
+	sei.cbSize = uint32(unsafe.Sizeof(sei))
+	r, _, _ := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		return errors.New("需要管理员权限，但提权被取消或失败")
+	}
+	h := sei.hProcess
+	if h == 0 {
+		return nil
+	}
+	defer procCloseHandle.Call(h)
+	for {
+		if debuggerPresent() {
+			procTerminateProcess.Call(h, 1)
+			return errors.New("检测到调试器，已终止")
+		}
+		w, _, _ := procWaitForSingle.Call(h, 400)
+		if w == 0 {
+			return nil
+		}
+	}
 }
 
 func deployFarms(c *Container, base string) {
